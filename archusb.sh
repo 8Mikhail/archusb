@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  Arch Gaming Installer — KDE Plasma + Btrfs/Snapper + Steam/PortProton + VR
-#  UEFI/GPT, Btrfs subvolumes, nvidia-open (RTX 4060), русский язык и раскладка
-#  Запуск из Live CD Arch Linux в UEFI-режиме (CSM выключен)
+#  Arch Gaming Installer "Aurora" v3.0
+#  KDE Plasma + Btrfs/Snapper (safe rollback) + Steam/PortProton + VR
+#  UEFI/GPT, nvidia-open (RTX 4060), русский язык, автоматический chroot
 # =============================================================================
-
 set -euo pipefail
 
 RED=$'\e[31m'; GRN=$'\e[32m'; YLW=$'\e[33m'; CYN=$'\e[36m'; RST=$'\e[0m'
+LOG_FILE="/tmp/arch_install_$(date +%Y%m%d_%H%M%S).log"
+exec > >(tee -a "$LOG_FILE") 2>&1
+
 info()  { echo -e "${CYN}[INFO]${RST} $*"; }
 warn()  { echo -e "${YLW}[WARN]${RST} $*"; }
 error() { echo -e "${RED}[ERROR]${RST} $*" >&2; exit 1; }
@@ -55,7 +57,7 @@ info "Форматирование ESP и Btrfs..."
 mkfs.fat -F32 -n ESP "$PART_ESP"
 mkfs.btrfs -f -L ARCH "$PART_ROOT"
 
-# ---------- Btrfs subvolumes ----------
+# ---------- Btrfs subvolumes (схема для безопасного отката) ----------
 info "Создание subvolumes..."
 mount "$PART_ROOT" /mnt
 for sub in @ @home @snapshots @var_log @var_cache @swap; do
@@ -66,6 +68,7 @@ umount /mnt
 MOUNT_OPTS="noatime,compress=zstd:3,ssd,discard=async,space_cache=v2"
 mount -o "${MOUNT_OPTS},subvol=@" "$PART_ROOT" /mnt
 mkdir -p /mnt/{home,.snapshots,var/log,var/cache,swap,efi}
+# ВАЖНО: /boot остаётся внутри @, ESP монтируется в /efi
 mount -o "${MOUNT_OPTS},subvol=@home" "$PART_ROOT" /mnt/home
 mount -o "${MOUNT_OPTS},subvol=@snapshots" "$PART_ROOT" /mnt/.snapshots
 mount -o "${MOUNT_OPTS},subvol=@var_log" "$PART_ROOT" /mnt/var/log
@@ -74,36 +77,31 @@ mount -o "${MOUNT_OPTS},subvol=@swap" "$PART_ROOT" /mnt/swap
 mount "$PART_ESP" /mnt/efi
 
 # ---------- Базовая система ----------
-info "pacstrap..."
-pacstrap -K /mnt \
+info "pacstrap (это займёт время)..."
+if ! pacstrap -K /mnt \
   base base-devel linux linux-firmware linux-headers \
   btrfs-progs amd-ucode intel-ucode \
   networkmanager bluez bluez-utils \
   nano vim git curl wget \
-  reflector snapper snap-pac \
+  reflector snapper snap-pac grub-btrfs \
   efibootmgr grub os-prober \
-  sudo
+  sudo; then
+  error "pacstrap завершился с ошибкой. Проверьте подключение к интернету и зеркала."
+fi
 
 genfstab -U /mnt >> /mnt/etc/fstab
 
-# ---------- Передача переменных в chroot ----------
-mkdir -p /mnt/tmp/install
-cat > /mnt/tmp/install/vars.sh <<EOF
-USERNAME="$USERNAME"
-USER_PASS="$USER_PASS"
-ROOT_PASS="$ROOT_PASS"
-EOF
-chmod 600 /mnt/tmp/install/vars.sh
+# ---------- Подготовка второго этапа (внутри chroot) ----------
+info "Подготовка скрипта настройки..."
+mkdir -p /mnt/root/setup
+cat > /mnt/root/setup/install.sh <<'CHROOT_SCRIPT'
+#!/usr/bin/env bash
+set -euo pipefail
+source /root/setup/vars.sh
 
-# ---------- arch-chroot ----------
-info "Настройка в arch-chroot..."
-arch-chroot /mnt /bin/bash -euo pipefail <<'CHROOT'
-source /tmp/install/vars.sh
-
-# ---------- Часовой пояс и локаль ----------
+# ---------- Локаль, время, консоль ----------
 ln -sf /usr/share/zoneinfo/Asia/Novokuznetsk /etc/localtime
 hwclock --systohc
-
 sed -i 's/^#ru_RU.UTF-8 UTF-8/ru_RU.UTF-8 UTF-8/' /etc/locale.gen
 sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
 locale-gen
@@ -125,15 +123,16 @@ useradd -m -G wheel -s /bin/bash "${USERNAME}"
 echo "${USERNAME}:${USER_PASS}" | chpasswd
 sed -i 's/^# %wheel ALL=(ALL:ALL) ALL/%wheel ALL=(ALL:ALL) ALL/' /etc/sudoers
 
-# ---------- Multilib (до установки игр!) ----------
+# ---------- Multilib (ДО установки игр!) ----------
 sed -i '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf
 pacman -Sy --noconfirm
 
-# ---------- Зеркала (Россия, HTTPS, быстрые) ----------
-reflector --country Russia --latest 20 --protocol https --sort rate --save /etc/pacman.d/mirrorlist
+# ---------- Зеркала (Россия, HTTPS) + запасное зеркало ----------
+reflector --country Russia --latest 20 --protocol https --sort rate --save /etc/pacman.d/mirrorlist || true
+echo "Server = https://mirror.yandex.ru/archlinux/\$repo/os/\$arch" >> /etc/pacman.d/mirrorlist
 pacman -Syy --noconfirm
 
-# ---------- KDE Plasma + базовые утилиты ----------
+# ---------- KDE Plasma + утилиты ----------
 pacman -S --noconfirm --needed \
   plasma-meta sddm kde-applications \
   konsole dolphin \
@@ -153,7 +152,7 @@ pacman -S --noconfirm --needed \
   vulkan-intel lib32-vulkan-intel \
   vulkan-tools
 
-# ---------- Игровой стек (официальные репозитории) ----------
+# ---------- Игровой стек (multilib уже включён) ----------
 pacman -S --noconfirm --needed \
   steam gamemode lib32-gamemode \
   mangohud lib32-mangohud \
@@ -164,49 +163,109 @@ pacman -S --noconfirm --needed \
 
 flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 
-# ---------- yay (от пользователя, не от root) ----------
+# ---------- yay-bin (бинарный пакет, не из исходников) ----------
 runuser -u "${USERNAME}" -- bash -c '
   cd /tmp
-  rm -rf yay
-  git clone https://aur.archlinux.org/yay.git
-  cd yay
+  rm -rf yay-bin
+  git clone https://aur.archlinux.org/yay-bin.git
+  cd yay-bin
   makepkg -si --noconfirm
 '
 
-# ---------- AUR: игры, VR, геймпады ----------
-runuser -u "${USERNAME}" -- yay -S --noconfirm --needed \
-  portproton \
-  monado \
-  envision-xr-git \
-  game-devices-udev \
-  xpadneo-dkms \
+# ---------- AUR: игры, VR, геймпады (БЕЗ --noconfirm, с обработкой ошибок) ----------
+AUR_PACKAGES=(
+  portproton
+  monado
+  envision-xr-git
+  game-devices-udev
+  xpadneo-dkms
   protonup-qt
+)
 
-# ---------- Snapper (снимки Btrfs) ----------
-snapper -c root create-config /
-snapper -c home create-config /home
-systemctl enable --now snapper-timeline.timer
-systemctl enable --now snapper-cleanup.timer
+for pkg in "${AUR_PACKAGES[@]}"; do
+  info "Установка AUR-пакета: $pkg"
+  if ! runuser -u "${USERNAME}" -- yay -S --needed "$pkg"; then
+    warn "Не удалось установить AUR-пакет: $pkg. Продолжаем установку."
+    warn "Вы сможете установить его позже вручную: yay -S $pkg"
+  fi
+done
 
-# ---------- Раскладка клавиатуры RU/EN в KDE ----------
-# Системный уровень (X11/Wayland)
+# ---------- Раскладка KDE Plasma 6 (RU/EN) ----------
 localectl set-x11-keymap "us,ru" pc105 "" grp:alt_shift_toggle
-# KDE Plasma 6: добавляем русскую раскладку в настройки пользователя
 runuser -u "${USERNAME}" -- bash -c '
   kwriteconfig6 --file kxkbrc --group Layout --key LayoutList "us,ru"
   kwriteconfig6 --file kxkbrc --group Layout --key Use true
   kwriteconfig6 --file kxkbrc --group Layout --key VariantList ","
+  kwriteconfig6 --file kxkbrc --group Layout --key ResetOldOptions true
   kwriteconfig6 --file kxkbrc --group Layout --key Options "grp:alt_shift_toggle"
+  dbus-send --session --type=signal --dest=org.kde.keyboard /Layouts org.kde.keyboard.reloadConfig 2>/dev/null || true
 '
 
-# ---------- Загрузчик GRUB (UEFI) ----------
+# ---------- Обход ловушки NVIDIA + Wayland: DRM KMS ----------
+sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="loglevel=3 quiet nvidia-drm.modeset=1"/' /etc/default/grub
+
+# ---------- GRUB (UEFI) ----------
 grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=ARCH
 grub-mkconfig -o /boot/grub/grub.cfg
 
-# ---------- Чистка временных файлов ----------
-rm -rf /tmp/install
+# ---------- Обход ловушки Bluetooth-геймпадов: параметры BLE ----------
+if [[ -f /etc/bluetooth/main.conf ]]; then
+  sed -i '/^\[LE\]/,/^\[/ s/^#\?MinConnectionInterval=.*/MinConnectionInterval=7/' /etc/bluetooth/main.conf || true
+  sed -i '/^\[LE\]/,/^\[/ s/^#\?MaxConnectionInterval=.*/MaxConnectionInterval=9/' /etc/bluetooth/main.conf || true
+  sed -i '/^\[LE\]/,/^\[/ s/^#\?ConnectionLatency=.*/ConnectionLatency=0/' /etc/bluetooth/main.conf || true
+fi
 
-CHROOT
+# ---------- Отложенная настройка Snapper + grub-btrfs (после первой загрузки) ----------
+cat > /etc/systemd/system/snapper-firstboot.service <<'SVC'
+[Unit]
+Description=Configure Snapper and grub-btrfs after first boot
+After=local-fs.target
+ConditionPathExists=!/var/lib/snapper/.configured
 
-info "Готово. Перезагрузитесь: reboot"
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/snapper-firstboot.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+SVC
+
+cat > /usr/local/bin/snapper-firstboot.sh <<'SVC_SCRIPT'
+#!/usr/bin/env bash
+set -e
+# Создаём конфигурации Snapper
+snapper -c root create-config / || true
+snapper -c home create-config /home || true
+# Включаем таймеры
+systemctl enable --now snapper-timeline.timer || true
+systemctl enable --now snapper-cleanup.timer || true
+# Включаем grub-btrfsd для синхронизации снапшотов с меню GRUB
+systemctl enable --now grub-btrfsd.service || true
+touch /var/lib/snapper/.configured
+SVC_SCRIPT
+chmod +x /usr/local/bin/snapper-firstboot.sh
+systemctl enable snapper-firstboot.service
+
+# ---------- Чистка ----------
+rm -rf /root/setup
+
+CHROOT_SCRIPT
+
+# Передаём переменные в chroot
+cat > /mnt/root/setup/vars.sh <<EOF
+USERNAME="$USERNAME"
+USER_PASS="$USER_PASS"
+ROOT_PASS="$ROOT_PASS"
+EOF
+chmod +x /mnt/root/setup/install.sh
+chmod 600 /mnt/root/setup/vars.sh
+
+# ---------- Автоматический вход в chroot ----------
+info "Выполнение настройки в arch-chroot (автоматически)..."
+if ! arch-chroot /mnt /bin/bash /root/setup/install.sh; then
+  error "Ошибка на этапе настройки в chroot. Проверьте лог: $LOG_FILE"
+fi
+
+info "Установка завершена. Перезагрузитесь: reboot"
 warn "Не забудьте извлечь установочный носитель."
