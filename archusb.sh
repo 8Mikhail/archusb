@@ -1,75 +1,83 @@
 #!/usr/bin/env bash
-# install-arch-portable.sh
-# Установка Arch Linux на внешний SSD (UEFI) для переносного использования.
-# Btrfs + субтомы + Snapper + KDE Plasma Wayland + все GPU + NTFS + Wi-Fi/Bluetooth.
-# + Защита от аварийного отключения питания (commit=5, flushoncommit, sysctl, udev).
-# Запускать из live-среды Arch Linux в режиме UEFI (Secure Boot отключён).
+# archusb.sh
+# Ustanovka perenosnoi Arch Linux na vneshnii SSD (UEFI).
+# Btrfs + subvoly + Snapper + KDE Plasma Wayland + vse GPU + NTFS + Wi-Fi/Bluetooth
+# + zashchita ot avariinogo otklyucheniya pitaniya (commit=5, flushoncommit, sysctl, udev).
 
 set -euo pipefail
 
-# ── Цвета и логирование ────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 LOG="/tmp/arch-install-$(date +%Y%m%d-%H%M%S).log"
 
 info()  { echo -e "${GREEN}[INFO]${NC} $*" | tee -a "$LOG"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC} $*" | tee -a "$LOG"; }
 error() { echo -e "${RED}[ERROR]${NC} $*" | tee -a "$LOG" >&2; exit 1; }
-step()  { echo -e "\n${BLUE}━━━ $* ━━━${NC}" | tee -a "$LOG"; }
+step()  { echo -e "\n${BLUE}=== $* ===${NC}" | tee -a "$LOG"; }
+
+uncomment_multilib() {
+    local conf="$1"
+    sed -i 's/^#\[multilib\]/[multilib]/' "$conf"
+    sed -i '/^\[multilib\]/{n;s/^#//}' "$conf"
+}
 
 # ── Проверки окружения ─────────────────────────────────────────────────────
-step "Проверка окружения"
+step "Proverka okruzheniya"
 
-[[ $EUID -eq 0 ]] || error "Скрипт нужно запускать от root."
-[[ -d /sys/firmware/efi ]] || error "Система загружена не в режиме UEFI. Переносная система требует UEFI."
-[[ -d /run/archiso ]] || warn "Не обнаружена live-среда Arch (/run/archiso отсутствует). Продолжаем, но будьте осторожны."
+[[ $EUID -eq 0 ]] || error "Zapuskait ot root."
+[[ -d /sys/firmware/efi ]] || error "Sistema zagruzhena ne v rezhime UEFI."
 
 if ! ping -c1 -W3 archlinux.org &>/dev/null; then
-    warn "Нет доступа в интернет. Установка пакетов может не удаться."
-    read -rp "Продолжить всё равно? (yes/no): " NET_CONFIRM
-    [[ "$NET_CONFIRM" == "yes" ]] || error "Отменено пользователем."
+    warn "Net dostupa v internet."
+    read -rp "Prodolzhit vse ravno? (yes/no): " NET_CONFIRM
+    [[ "$NET_CONFIRM" == "yes" ]] || error "Otmenno."
 fi
 
 # ── Выбор целевого диска ───────────────────────────────────────────────────
-step "Доступные блочные устройства"
+step "Dostupnye blokovye ustroistva"
 lsblk -d -o NAME,SIZE,MODEL,TRAN | tee -a "$LOG"
 echo
-warn "ВНИМАНИЕ: все данные на выбранном диске будут УНИЧТОЖЕНЫ."
-read -rp "Введите имя целевого диска (например, sdb или nvme0n1): " DISK_NAME
+warn "VNIMANIE: vse dannye na vybrannom diske budut UNICHTOZHENY."
+read -rp "Vvedite imya celevogo diska (naprimer, sdd ili nvme0n1): " DISK_NAME
 DISK="/dev/${DISK_NAME}"
-[[ -b "$DISK" ]] || error "Устройство $DISK не найдено."
+[[ -b "$DISK" ]] || error "Ustroistvo $DISK ne naideno."
 
-# Проверка, что диск не является корневым
 if findmnt -rn -o SOURCE / | grep -q "^${DISK}"; then
-    error "Диск $DISK является корневым для текущей live-среды. Выберите другой."
+    error "Disk $DISK yavlyaetsya kornevym dlya live-sredy."
 fi
 
-# Показываем ещё раз для подтверждения
 lsblk "$DISK" | tee -a "$LOG"
-read -rp "Это точно целевой диск? Введите 'yes' для продолжения: " CONFIRM
-[[ "$CONFIRM" == "yes" ]] || { info "Отменено."; exit 0; }
+read -rp "Eto tochno celevoi disk? Vvedite 'yes' dlya prodolzheniya: " CONFIRM
+[[ "$CONFIRM" == "yes" ]] || { info "Otmenno."; exit 0; }
 
-# ── Ввод параметров системы ────────────────────────────────────────────────
-step "Параметры системы"
+# ── Параметры системы ──────────────────────────────────────────────────────
+step "Parametry sistemy"
 
-read -rp "Имя пользователя: " USERNAME
-[[ -n "$USERNAME" ]] || error "Имя пользователя не может быть пустым."
-read -rsp "Пароль для $USERNAME: " USERPASS; echo
-read -rsp "Пароль для root: " ROOTPASS; echo
-read -rp "Часовой пояс (например, Europe/Moscow): " TIMEZONE
-[[ -f "/usr/share/zoneinfo/$TIMEZONE" ]] || error "Часовой пояс $TIMEZONE не найден."
-read -rp "Имя хоста [arch-portable]: " HOSTNAME
+read -rp "Imya polzovatelya: " USERNAME
+[[ -n "$USERNAME" ]] || error "Imya polzovatelya ne mozhet byt pustym."
+read -rsp "Parol dlya $USERNAME: " USERPASS; echo
+read -rsp "Parol dlya root: " ROOTPASS; echo
+read -rp "Chasovoi poyas (naprimer, Europe/Moscow): " TIMEZONE
+[[ -f "/usr/share/zoneinfo/$TIMEZONE" ]] || error "Chasovoi poyas $TIMEZONE ne naiden."
+read -rp "Imya hosta [arch-portable]: " HOSTNAME
 HOSTNAME="${HOSTNAME:-arch-portable}"
 
-export USERNAME USERPASS ROOTPASS TIMEZONE HOSTNAME
+# ── Очистка перед разметкой ────────────────────────────────────────────────
+step "Ochistka predydushchih montirovanii"
+umount -R /mnt 2>/dev/null || true
+swapoff -a 2>/dev/null || true
 
-# ── Разметка диска ─────────────────────────────────────────────────────────
-step "Разметка $DISK (GPT)"
+# ── Разметка ───────────────────────────────────────────────────────────────
+step "Razmetka $DISK (GPT)"
 
+wipefs -af "$DISK" 2>/dev/null || true
 parted -s "$DISK" mklabel gpt
 parted -s "$DISK" mkpart ESP fat32 1MiB 1GiB
 parted -s "$DISK" set 1 esp on
 parted -s "$DISK" mkpart swap linux-swap 1GiB 9GiB
 parted -s "$DISK" mkpart root btrfs 9GiB 100%
+
+partprobe "$DISK"
+udevadm settle
 
 if [[ "$DISK" == *"nvme"* ]] || [[ "$DISK" == *"mmcblk"* ]]; then
     PART_PREFIX="${DISK}p"
@@ -83,42 +91,59 @@ ROOT_PART="${PART_PREFIX}3"
 info "EFI: $EFI_PART | Swap: $SWAP_PART | Root: $ROOT_PART"
 
 # ── Форматирование ─────────────────────────────────────────────────────────
-step "Форматирование разделов"
+step "Formatirovanie razdelov"
 
 mkfs.fat -F32 "$EFI_PART"
 mkswap "$SWAP_PART"
 mkfs.btrfs -f "$ROOT_PART"
 
 # ── Создание субтомов Btrfs ────────────────────────────────────────────────
-step "Создание субтомов Btrfs"
+step "Sozdanie subtomov Btrfs"
 
-mount "$ROOT_PART" /mnt
+mkdir -p /mnt
+mount -t btrfs "$ROOT_PART" /mnt
 for sv in @ @home @var @snapshots @log @pkg; do
     btrfs subvolume create "/mnt/$sv"
 done
 umount /mnt
 
 # ── Монтирование с опциями энергозащиты ────────────────────────────────────
-step "Монтирование файловых систем"
+step "Montirovanie failovoi sistemy"
 
-# commit=5 — фиксировать транзакцию каждые 5 секунд (по умолчанию 30)
-# flushoncommit — при каждом commit сбрасывать ВСЕ данные, а не только метаданные
 BTRFS_OPTS="compress=zstd,noatime,ssd,discard=async,commit=5,flushoncommit"
 
-mount -o "${BTRFS_OPTS},subvol=@" "$ROOT_PART" /mnt
-mkdir -p /mnt/{home,var,.snapshots,var/log,var/cache/pacman/pkg,boot/efi}
-mount -o "${BTRFS_OPTS},subvol=@home"      "$ROOT_PART" /mnt/home
-mount -o "${BTRFS_OPTS},subvol=@var"       "$ROOT_PART" /mnt/var
-mount -o "${BTRFS_OPTS},subvol=@snapshots" "$ROOT_PART" /mnt/.snapshots
-mount -o "${BTRFS_OPTS},subvol=@log"       "$ROOT_PART" /mnt/var/log
-mount -o "${BTRFS_OPTS},subvol=@pkg"       "$ROOT_PART" /mnt/var/cache/pacman/pkg
+# 1. Корневой субтом
+mount -t btrfs -o "${BTRFS_OPTS},subvol=@" "$ROOT_PART" /mnt
+
+# 2. Точки верхнего уровня
+mkdir -p /mnt/home /mnt/var /mnt/.snapshots /mnt/boot/efi
+
+# 3. Монтируем @home, @var, @snapshots
+mount -t btrfs -o "${BTRFS_OPTS},subvol=@home"      "$ROOT_PART" /mnt/home
+mount -t btrfs -o "${BTRFS_OPTS},subvol=@var"       "$ROOT_PART" /mnt/var
+mount -t btrfs -o "${BTRFS_OPTS},subvol=@snapshots" "$ROOT_PART" /mnt/.snapshots
+
+# 4. Точки внутри @var — строго ПОСЛЕ монтирования @var
+mkdir -p /mnt/var/log /mnt/var/cache/pacman/pkg
+
+# 5. Монтируем @log и @pkg
+mount -t btrfs -o "${BTRFS_OPTS},subvol=@log" "$ROOT_PART" /mnt/var/log
+mount -t btrfs -o "${BTRFS_OPTS},subvol=@pkg" "$ROOT_PART" /mnt/var/cache/pacman/pkg
+
+# 6. EFI и swap
 mount "$EFI_PART" /mnt/boot/efi
 swapon "$SWAP_PART"
 
 # ── Установка базовой системы ──────────────────────────────────────────────
-step "Установка пакетов (это может занять время)"
+step "Ustanovka paketov (eto mozhet zanyat vremya)"
 
-reflector --latest 20 --sort rate --save /etc/pacman.d/mirrorlist 2>/dev/null || warn "reflector не сработал, используются текущие зеркала."
+# Включаем multilib в live-среде
+uncomment_multilib /etc/pacman.conf
+pacman -Sy --noconfirm
+
+if command -v reflector &>/dev/null; then
+    reflector --latest 20 --sort rate --save /etc/pacman.d/mirrorlist 2>/dev/null || warn "reflector ne srabotal."
+fi
 
 pacstrap -K /mnt \
     base base-devel linux linux-headers linux-firmware \
@@ -135,21 +160,29 @@ pacstrap -K /mnt \
     man-db man-pages \
     hdparm
 
-# ── Генерация fstab с опциями энергозащиты ─────────────────────────────────
-step "Генерация /etc/fstab"
+# ── Генерация fstab ────────────────────────────────────────────────────────
+step "Generaciya /etc/fstab"
 
 genfstab -U /mnt >> /mnt/etc/fstab
-
-# Добавляем commit=5 и flushoncommit ко всем btrfs-строкам
-sed -i '/btrfs/s/compress=zstd/compress=zstd,commit=5,flushoncommit/' /mnt/etc/fstab
-
 cat /mnt/etc/fstab | tee -a "$LOG"
 
-# ── Chroot-настройка ───────────────────────────────────────────────────────
-step "Настройка системы в chroot"
+# ── Сохранение переменных для chroot ───────────────────────────────────────
+{
+    echo "USERNAME=$(printf '%q' "$USERNAME")"
+    echo "USERPASS=$(printf '%q' "$USERPASS")"
+    echo "ROOTPASS=$(printf '%q' "$ROOTPASS")"
+    echo "TIMEZONE=$(printf '%q' "$TIMEZONE")"
+    echo "HOSTNAME=$(printf '%q' "$HOSTNAME")"
+} > /mnt/root/install.env
+chmod 600 /mnt/root/install.env
 
-arch-chroot /mnt /bin/bash -c '
+# ── Chroot-настройка ───────────────────────────────────────────────────────
+step "Nastroika sistemy v chroot"
+
+arch-chroot /mnt /bin/bash <<'CHROOT'
 set -euo pipefail
+source /root/install.env
+rm -f /root/install.env
 
 # Часовой пояс
 ln -sf "/usr/share/zoneinfo/${TIMEZONE}" /etc/localtime
@@ -170,27 +203,40 @@ echo "${USERNAME}:${USERPASS}" | chpasswd
 echo "root:${ROOTPASS}" | chpasswd
 echo "%wheel ALL=(ALL:ALL) ALL" > /etc/sudoers.d/wheel
 
-# ── mkinitcpio: критически важно для переносной системы ────────────────────
-sed -i "/^HOOKS=/c\HOOKS=(base udev block keyboard autodetect microcode modconf kms keymap consolefont filesystems fsck grub-btrfs-overlayfs)" /etc/mkinitcpio.conf
-sed -i "/^MODULES=/c\MODULES=(usb_storage uas)" /etc/mkinitcpio.conf
+# Включаем multilib в установленной системе
+sed -i 's/^#\[multilib\]/[multilib]/' /etc/pacman.conf
+sed -i '/^\[multilib\]/{n;s/^#//}' /etc/pacman.conf
+pacman -Sy --noconfirm
 
-# NVIDIA: modeset для Wayland
+# mkinitcpio: переносная система
+sed -i '/^HOOKS=/c\HOOKS=(base udev block keyboard autodetect microcode modconf kms keymap consolefont filesystems fsck grub-btrfs-overlayfs)' /etc/mkinitcpio.conf
+sed -i '/^MODULES=/c\MODULES=(usb_storage uas)' /etc/mkinitcpio.conf
+
+# NVIDIA modeset для Wayland
 echo "options nvidia_drm modeset=1" > /etc/modprobe.d/nvidia_drm.conf
 
 mkinitcpio -P
 
-# ── GRUB: --removable для загрузки на любом UEFI ───────────────────────────
+# GRUB --removable
 grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --recheck
 grub-mkconfig -o /boot/grub/grub.cfg
 
-# ── SDDM: сессия Wayland по умолчанию ──────────────────────────────────────
+# SDDM: Wayland greeter + предвыбор сессии Plasma Wayland
 mkdir -p /etc/sddm.conf.d
-cat > /etc/sddm.conf.d/wayland.conf <<"SDDM"
-[Autologin]
-Session=plasmawayland
+cat > /etc/sddm.conf.d/10-wayland.conf <<"SDDM"
+[General]
+DisplayServer=wayland
 SDDM
 
-# ── Службы ─────────────────────────────────────────────────────────────────
+mkdir -p /var/lib/sddm
+cat > /var/lib/sddm/state.conf <<STATE
+[Last]
+Session=/usr/share/wayland-sessions/plasmawayland.desktop
+User=${USERNAME}
+STATE
+chown -R sddm:sddm /var/lib/sddm 2>/dev/null || true
+
+# Службы
 systemctl enable NetworkManager
 systemctl enable bluetooth
 systemctl enable sddm
@@ -201,42 +247,38 @@ systemctl enable fstrim.timer
 systemctl enable btrfs-scrub.timer
 systemctl enable systemd-timesyncd
 
-# ── Snapper: конфигурация для корня ────────────────────────────────────────
+# Snapper
 snapper -c root create-config /
 
-# ── ЗАЩИТА ОТ АВАРИЙНОГО ОТКЛЮЧЕНИЯ ПИТАНИЯ: sysctl ────────────────────────
-# Уменьшаем время жизни "грязных" страниц в кэше ядра и интервал пробуждения
-# flusher-потоков. Данные быстрее попадают на диск.
+# sysctl против потери данных при отключении питания
 cat > /etc/sysctl.d/99-dirty.conf <<"SYSCTL"
 vm.dirty_expire_centisecs = 500
 vm.dirty_writeback_centisecs = 100
 SYSCTL
 
-# ── ЗАЩИТА ОТ АВАРИЙНОГО ОТКЛЮЧЕНИЯ ПИТАНИЯ: udev ──────────────────────────
-# Отключаем кэш записи на USB-дисках (если контроллер моста это поддерживает).
-# Правило срабатывает при добавлении/изменении устройства sd[a-z].
+# udev: отключение кэша записи USB-дисков
 cat > /etc/udev/rules.d/99-usb-nocache.rules <<"UDEV"
 ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sd[a-z]", RUN+="/usr/bin/hdparm -W 0 /dev/%k"
 UDEV
 
-# ── NTFS: комментарий для будущего монтирования ────────────────────────────
+# Пример NTFS
 cat >> /etc/fstab <<"FSTAB"
 
-# Пример монтирования NTFS-раздела (замените UUID и путь):
+# Primer NTFS (zamenite UUID i uid):
 # UUID=XXXX-XXXX /mnt/ntfs ntfs3 defaults,uid=1000,gid=1000,umask=022 0 0
 FSTAB
 
 echo "CHROOT_OK" > /tmp/chroot_status
-' && info "Chroot-настройка завершена успешно." || error "Ошибка в chroot. Проверьте лог: $LOG"
+CHROOT
+info "Nastroika v chroot zavershena uspeshno."
 
 # ── Завершение ─────────────────────────────────────────────────────────────
-step "Завершение установки"
+step "Zavershenie ustanovki"
 
-info "Размонтирование файловых систем..."
 umount -R /mnt
 swapoff "$SWAP_PART" 2>/dev/null || true
 
-info "✅ Установка завершена."
-info "Перезагрузитесь, выберите внешний SSD в UEFI-загрузчике."
-info "Secure Boot на всех целевых машинах должен быть ОТКЛЮЧЁН."
-info "Лог установки: $LOG"
+info "Ustanovka zavershena."
+info "Perezagruzites i vyberite vneshnii SSD v UEFI-zagruzchike."
+info "Secure Boot dolzhen byt OTKLYUCHEN na vseh celevyh mashinah."
+info "Log: $LOG"
