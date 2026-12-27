@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
-#  Arch Linux Gaming Installer (UEFI + GPT + Btrfs + Snapper + KDE + NVIDIA)
-#  Версия 3: Pico 4 (WiVRn) + Xbox геймпад (xpadneo / xone)
+#  Arch Linux Gaming Installer (Universal / Portable)
+#  UEFI + GPT + Btrfs + Snapper + KDE + NVIDIA + Pico 4 + Xbox
+#  Работает на любом ПК и с любого USB-порта (внешний SSD)
 # ==============================================================================
 set -euo pipefail
 
@@ -17,7 +18,7 @@ fi
 setfont cyr-sun16 2>/dev/null || true
 loadkeys ru 2>/dev/null || true
 
-for cmd in pacstrap genfstab arch-chroot sgdisk mkfs.btrfs; do
+for cmd in pacstrap genfstab arch-chroot sgdisk mkfs.btrfs lspci lsusb; do
     command -v "$cmd" >/dev/null || error "Не найдена утилита: $cmd"
 done
 
@@ -102,16 +103,17 @@ pacstrap -K /mnt \
     base base-devel linux linux-firmware linux-headers \
     btrfs-progs snapper snap-pac grub-btrfs inotify-tools \
     sudo nano vim networkmanager iwd bluez bluez-utils \
-    amd-ucode intel-ucode nvidia nvidia-utils nvidia-settings \
+    amd-ucode intel-ucode \
+    mesa vulkan-radeon vulkan-intel nvidia-open-dkms nvidia-utils nvidia-settings \
     pipewire pipewire-pulse wireplumber \
     plasma-meta kde-applications-meta sddm dolphin konsole \
     noto-fonts noto-fonts-cjk ttf-liberation \
-    firefox git reflector \
+    firefox git reflector pciutils usbutils \
     vulkan-icd-loader vulkan-tools \
     gamemode mangohud lutris wine winetricks gamescope
 
 # --- 9. ГЕНЕРАЦИЯ FSTAB ---
-info "Генерация fstab..."
+info "Генерация fstab (UUID)..."
 genfstab -U /mnt > /mnt/etc/fstab
 
 # --- 10. НАСТРОЙКА ВНУТРИ CHROOT ---
@@ -145,7 +147,7 @@ echo "${USERNAME} ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/10-install
 sed -i '/\[multilib\]/,/Include/ s/^#//' /etc/pacman.conf
 pacman -Syy
 
-# Установка 32-битных и игровых пакетов
+# 32-битные и игровые пакеты
 pacman -S --noconfirm \
     steam \
     lib32-nvidia-utils \
@@ -155,25 +157,30 @@ pacman -S --noconfirm \
     lib32-pipewire \
     lib32-pipewire-pulse
 
+# --- УНИВЕРСАЛЬНЫЙ INITRAMFS (загрузка на разном железе и с любого USB) ---
+# Перемещаем block и keyboard ПЕРЕД autodetect, чтобы в initramfs попали
+# все модули блок-устройств и клавиатур, а не только текущего ПК.
+sed -i 's/^HOOKS=.*/HOOKS=(base udev block keyboard autodetect modconf kms keyboard keymap consolefont block filesystems fsck)/' /etc/mkinitcpio.conf
+mkinitcpio -P
+
 # Настройка Snapper
 snapper -c root create-config /
 snapper -c home create-config /home
 systemctl enable snapper-timeline.timer snapper-cleanup.timer
 
-# Настройка GRUB (UEFI)
-grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=GRUB
+# --- GRUB С ФЛАГОМ --removable (загрузка с любого ПК/порта) ---
+grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=GRUB --removable
 grub-mkconfig -o /boot/grub/grub.cfg
 
 # Включение служб
 systemctl enable NetworkManager
 systemctl enable bluetooth
 systemctl enable sddm
-systemctl enable --user gamemoded.service 2>/dev/null || true
 
 # Reflector для российских зеркал
 reflector --country Russia --latest 10 --protocol https --sort rate --save /etc/pacman.d/mirrorlist
 
-# --- АВТОМАТИЧЕСКАЯ НАСТРОЙКА РАСКЛАДКИ КЛАВИАТУРЫ В KDE ---
+# --- РАСКЛАДКА КЛАВИАТУРЫ В KDE (us,ru / Alt+Shift) ---
 mkdir -p /home/${USERNAME}/.config
 cat > /home/${USERNAME}/.config/kxkbrc <<'KXKB'
 [Layout]
@@ -186,12 +193,11 @@ chown -R ${USERNAME}:${USERNAME} /home/${USERNAME}/.config
 localectl set-keymap ru
 localectl set-x11-keymap us,ru pc105 grp:alt_shift_toggle
 
-# --- НАСТРОЙКА BLUETOOTH ДЛЯ XBOX-ГЕЙМПАДА ---
-# Снижаем задержку и предотвращаем «засыпание» контроллера
+# --- BLUETOOTH ДЛЯ XBOX-ГЕЙМПАДА ---
 sed -i '/^\[LE\]/,/^\[/ s/^#ConnectionLatency.*/ConnectionLatency=0/' /etc/bluetooth/main.conf
 grep -q '^ConnectionLatency=0' /etc/bluetooth/main.conf || sed -i '/^\[LE\]/a ConnectionLatency=0' /etc/bluetooth/main.conf
 
-# --- УСТАНОВКА YAY И AUR-ПАКЕТОВ ОТ ИМЕНИ ПОЛЬЗОВАТЕЛЯ ---
+# --- YAY И AUR-ПАКЕТЫ ---
 runuser -u ${USERNAME} -- bash -c '
 cd /home/${USERNAME}
 git clone https://aur.archlinux.org/yay.git
@@ -199,8 +205,8 @@ cd yay
 makepkg -si --noconfirm
 '
 
-# AUR-пакеты: Pico 4 (WiVRn), Xbox геймпад, игровые утилиты
 runuser -u ${USERNAME} -- yay -S --noconfirm \
+    chwd-arch-git \
     wivrn-server \
     wivrn-dashboard \
     xpadneo-dkms \
@@ -209,6 +215,10 @@ runuser -u ${USERNAME} -- yay -S --noconfirm \
     portproton \
     protontricks \
     goverlay
+
+# --- АВТОПОДБОР ДРАЙВЕРОВ GPU (chwd) ---
+# Определяет видеокарту и устанавливает/настраивает нужный драйвер.
+runuser -u ${USERNAME} -- sudo chwd -a || warn "chwd -a завершился с ошибкой, проверьте драйверы вручную."
 
 # Удаляем временный sudoers-файл
 rm -f /etc/sudoers.d/10-install
@@ -221,3 +231,4 @@ CHROOT_EOF
 info "Установка завершена! Размонтирование и перезагрузка..."
 umount -R /mnt
 echo -e "${GREEN}Готово. Извлеките установочный носитель и перезагрузитесь.${NC}"
+echo -e "${GREEN}Система настроена для загрузки на любом ПК и с любого USB-порта.${NC}"
