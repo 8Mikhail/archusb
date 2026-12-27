@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # archusb.sh
-# Ustanovka perenosnoi Arch Linux na vneshnii SSD (UEFI).
-# Btrfs + subvoly + Snapper + KDE Plasma Wayland + vse GPU + NTFS + Wi-Fi/Bluetooth
-# + zashchita ot avariinogo otklyucheniya pitaniya (commit=5, flushoncommit, sysctl, udev).
+# Ustanovka perenosnoi Arch Linux na vneshnii SSD (UEFI) s igrovym stekom.
+# Btrfs + Snapper + KDE Plasma Wayland + vse GPU (64/32) + NTFS + Wi-Fi/Bluetooth
+# + Steam, PortProton, gamepady, VR (OpenXR/Monado) + zashchita pitaniya + RU zerkala.
 
 set -euo pipefail
 
@@ -18,6 +18,19 @@ uncomment_multilib() {
     local conf="$1"
     sed -i 's/^#\[multilib\]/[multilib]/' "$conf"
     sed -i '/^\[multilib\]/{n;s/^#//}' "$conf"
+}
+
+write_ru_mirrorlist() {
+    cat > /etc/pacman.d/mirrorlist <<'MIRRORLIST'
+## Arch Linux repository mirrorlist
+## Rossiiskie HTTPS-zerkala (bystraya zagruzka v RF)
+
+Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch
+Server = https://mirror.kpfu.ru/archlinux/$repo/os/$arch
+Server = https://repository.su/archlinux/$repo/os/$arch
+Server = https://mirror.truenetwork.ru/archlinux/$repo/os/$arch
+Server = https://mirror.nw-sys.ru/archlinux/$repo/os/$arch
+MIRRORLIST
 }
 
 # ── Проверки окружения ─────────────────────────────────────────────────────
@@ -112,38 +125,39 @@ step "Montirovanie failovoi sistemy"
 
 BTRFS_OPTS="compress=zstd,noatime,ssd,discard=async,commit=5,flushoncommit"
 
-# 1. Корневой субтом
 mount -t btrfs -o "${BTRFS_OPTS},subvol=@" "$ROOT_PART" /mnt
 
-# 2. Точки верхнего уровня
 mkdir -p /mnt/home /mnt/var /mnt/.snapshots /mnt/boot/efi
 
-# 3. Монтируем @home, @var, @snapshots
 mount -t btrfs -o "${BTRFS_OPTS},subvol=@home"      "$ROOT_PART" /mnt/home
 mount -t btrfs -o "${BTRFS_OPTS},subvol=@var"       "$ROOT_PART" /mnt/var
 mount -t btrfs -o "${BTRFS_OPTS},subvol=@snapshots" "$ROOT_PART" /mnt/.snapshots
 
-# 4. Точки внутри @var — строго ПОСЛЕ монтирования @var
+# ВАЖНО: точки внутри @var создаются ТОЛЬКО после монтирования @var
 mkdir -p /mnt/var/log /mnt/var/cache/pacman/pkg
 
-# 5. Монтируем @log и @pkg
 mount -t btrfs -o "${BTRFS_OPTS},subvol=@log" "$ROOT_PART" /mnt/var/log
 mount -t btrfs -o "${BTRFS_OPTS},subvol=@pkg" "$ROOT_PART" /mnt/var/cache/pacman/pkg
 
-# 6. EFI и swap
 mount "$EFI_PART" /mnt/boot/efi
 swapon "$SWAP_PART"
 
-# ── Установка базовой системы ──────────────────────────────────────────────
-step "Ustanovka paketov (eto mozhet zanyat vremya)"
+# ── Российские зеркала + multilib + ParallelDownloads ──────────────────────
+step "Nastroika rossiiskih zerkal"
 
-# Включаем multilib в live-среде
+write_ru_mirrorlist
 uncomment_multilib /etc/pacman.conf
+
+if grep -q '^#ParallelDownloads' /etc/pacman.conf; then
+    sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
+elif ! grep -q '^ParallelDownloads' /etc/pacman.conf; then
+    echo 'ParallelDownloads = 10' >> /etc/pacman.conf
+fi
+
 pacman -Sy --noconfirm
 
-if command -v reflector &>/dev/null; then
-    reflector --latest 20 --sort rate --save /etc/pacman.d/mirrorlist 2>/dev/null || warn "reflector ne srabotal."
-fi
+# ── Установка базовой системы и игровых пакетов ────────────────────────────
+step "Ustanovka paketov (eto mozhet zanyat vremya)"
 
 pacstrap -K /mnt \
     base base-devel linux linux-headers linux-firmware \
@@ -153,12 +167,21 @@ pacstrap -K /mnt \
     snapper snap-pac grub-btrfs inotify-tools \
     plasma-meta sddm \
     mesa vulkan-intel vulkan-radeon \
+    vulkan-icd-loader lib32-vulkan-icd-loader \
+    lib32-mesa lib32-vulkan-intel lib32-vulkan-radeon \
     nvidia-dkms nvidia-utils lib32-nvidia-utils \
     egl-wayland \
     intel-ucode amd-ucode \
-    sudo nano vim git reflector \
+    sudo nano vim git \
     man-db man-pages \
-    hdparm
+    hdparm \
+    steam \
+    gamemode lib32-gamemode \
+    mangohud lib32-mangohud \
+    openxr \
+    joystick evtest \
+    vulkan-tools \
+    xdg-desktop-portal xdg-desktop-portal-kde
 
 # ── Генерация fstab ────────────────────────────────────────────────────────
 step "Generaciya /etc/fstab"
@@ -201,14 +224,62 @@ echo "${HOSTNAME}" > /etc/hostname
 useradd -m -G wheel -s /bin/bash "${USERNAME}"
 echo "${USERNAME}:${USERPASS}" | chpasswd
 echo "root:${ROOTPASS}" | chpasswd
-echo "%wheel ALL=(ALL:ALL) ALL" > /etc/sudoers.d/wheel
 
-# Включаем multilib в установленной системе
+# Временный NOPASSWD для сборки AUR внутри chroot (потом удалим)
+echo "%wheel ALL=(ALL:ALL) ALL" > /etc/sudoers.d/wheel
+echo "%wheel ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/99-temp-nopasswd
+chmod 440 /etc/sudoers.d/99-temp-nopasswd
+
+# Российские зеркала внутри установленной системы
+cat > /etc/pacman.d/mirrorlist <<'MIRRORLIST'
+Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch
+Server = https://mirror.kpfu.ru/archlinux/$repo/os/$arch
+Server = https://repository.su/archlinux/$repo/os/$arch
+Server = https://mirror.truenetwork.ru/archlinux/$repo/os/$arch
+Server = https://mirror.nw-sys.ru/archlinux/$repo/os/$arch
+MIRRORLIST
+
+# multilib + ParallelDownloads внутри системы
 sed -i 's/^#\[multilib\]/[multilib]/' /etc/pacman.conf
 sed -i '/^\[multilib\]/{n;s/^#//}' /etc/pacman.conf
+if grep -q '^#ParallelDownloads' /etc/pacman.conf; then
+    sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
+fi
 pacman -Sy --noconfirm
 
-# mkinitcpio: переносная система
+# ── AUR: yay-bin + PortProton + геймпады + VR ──────────────────────────────
+echo "[INFO] Ustanovka yay-bin..."
+mkdir -p /tmp/yay-bin
+git clone https://aur.archlinux.org/yay-bin.git /tmp/yay-bin
+chown -R "${USERNAME}:${USERNAME}" /tmp/yay-bin
+(
+    cd /tmp/yay-bin
+    sudo -u "${USERNAME}" makepkg -si --noconfirm
+)
+rm -rf /tmp/yay-bin
+
+echo "[INFO] Ustanovka AUR paketov (PortProton, gamepady, VR)..."
+AUR_FAIL="/tmp/aur_failures.log"
+: > "$AUR_FAIL"
+
+for pkg in \
+    portproton \
+    game-devices-udev \
+    xpadneo-dkms \
+    dualsensectl \
+    monado-git \
+    libsurvive-git
+do
+    echo "[INFO] AUR: $pkg"
+    if ! sudo -u "${USERNAME}" yay -S --noconfirm --needed "$pkg"; then
+        echo "FAILED: $pkg" | tee -a "$AUR_FAIL"
+    fi
+done
+
+# Убираем временный NOPASSWD
+rm -f /etc/sudoers.d/99-temp-nopasswd
+
+# ── mkinitcpio: переносная система ─────────────────────────────────────────
 sed -i '/^HOOKS=/c\HOOKS=(base udev block keyboard autodetect microcode modconf kms keymap consolefont filesystems fsck grub-btrfs-overlayfs)' /etc/mkinitcpio.conf
 sed -i '/^MODULES=/c\MODULES=(usb_storage uas)' /etc/mkinitcpio.conf
 
@@ -248,7 +319,7 @@ systemctl enable btrfs-scrub.timer
 systemctl enable systemd-timesyncd
 
 # Snapper
-snapper -c root create-config /
+snapper -c root create-config / || true
 
 # sysctl против потери данных при отключении питания
 cat > /etc/sysctl.d/99-dirty.conf <<"SYSCTL"
@@ -271,6 +342,11 @@ FSTAB
 echo "CHROOT_OK" > /tmp/chroot_status
 CHROOT
 info "Nastroika v chroot zavershena uspeshno."
+
+if [[ -s /mnt/tmp/aur_failures.log ]]; then
+    warn "Nekotorye AUR-pakety ne ustanovilis (sm. /tmp/aur_failures.log v sisteme):"
+    cat /mnt/tmp/aur_failures.log | tee -a "$LOG"
+fi
 
 # ── Завершение ─────────────────────────────────────────────────────────────
 step "Zavershenie ustanovki"
