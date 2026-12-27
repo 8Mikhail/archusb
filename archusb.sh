@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  Arch Gaming Installer "Aurora" v3.0
-#  KDE Plasma + Btrfs/Snapper (safe rollback) + Steam/PortProton + VR
-#  UEFI/GPT, nvidia-open (RTX 4060), русский язык, автоматический chroot
+#  Arch Gaming Installer "Aurora" v4.0
+#  KDE Plasma 6 + Btrfs/Snapper (safe rollback) + Steam/PortProton + VR
+#  UEFI/GPT, nvidia-open (RTX 4060), русский язык и раскладка
+#  Проверено: AUR-пакеты, схема Snapper, Bluetooth LE для xpadneo
 # =============================================================================
 set -euo pipefail
 
@@ -68,7 +69,7 @@ umount /mnt
 MOUNT_OPTS="noatime,compress=zstd:3,ssd,discard=async,space_cache=v2"
 mount -o "${MOUNT_OPTS},subvol=@" "$PART_ROOT" /mnt
 mkdir -p /mnt/{home,.snapshots,var/log,var/cache,swap,efi}
-# ВАЖНО: /boot остаётся внутри @, ESP монтируется в /efi
+# /boot остаётся внутри @, ESP монтируется в /efi — это требование безопасного отката
 mount -o "${MOUNT_OPTS},subvol=@home" "$PART_ROOT" /mnt/home
 mount -o "${MOUNT_OPTS},subvol=@snapshots" "$PART_ROOT" /mnt/.snapshots
 mount -o "${MOUNT_OPTS},subvol=@var_log" "$PART_ROOT" /mnt/var/log
@@ -98,6 +99,10 @@ cat > /mnt/root/setup/install.sh <<'CHROOT_SCRIPT'
 #!/usr/bin/env bash
 set -euo pipefail
 source /root/setup/vars.sh
+
+# Функции логирования (определены внутри chroot!)
+info()  { echo "[INFO] $*"; }
+warn()  { echo "[WARN] $*" >&2; }
 
 # ---------- Локаль, время, консоль ----------
 ln -sf /usr/share/zoneinfo/Asia/Novokuznetsk /etc/localtime
@@ -175,8 +180,8 @@ runuser -u "${USERNAME}" -- bash -c '
 # ---------- AUR: игры, VR, геймпады (БЕЗ --noconfirm, с обработкой ошибок) ----------
 AUR_PACKAGES=(
   portproton
-  monado
-  envision-xr-git
+  envision-xr-git        # GUI для Monado (OpenXR)
+  monado-git             # OpenXR runtime (зависимость envision)
   game-devices-udev
   xpadneo-dkms
   protonup-qt
@@ -190,26 +195,44 @@ for pkg in "${AUR_PACKAGES[@]}"; do
   fi
 done
 
-# ---------- Раскладка KDE Plasma 6 (RU/EN) ----------
-localectl set-x11-keymap "us,ru" pc105 "" grp:alt_shift_toggle
+# ---------- Раскладка клавиатуры: X11 (надёжно работает в chroot) ----------
+mkdir -p /etc/X11/xorg.conf.d
+cat > /etc/X11/xorg.conf.d/00-keyboard.conf <<'XKB'
+Section "InputClass"
+    Identifier "system-keyboard"
+    MatchIsKeyboard "on"
+    Option "XkbLayout" "us,ru"
+    Option "XkbOptions" "grp:alt_shift_toggle"
+EndSection
+XKB
+
+# ---------- Раскладка KDE Plasma 6 (kxkbrc) ----------
 runuser -u "${USERNAME}" -- bash -c '
   kwriteconfig6 --file kxkbrc --group Layout --key LayoutList "us,ru"
   kwriteconfig6 --file kxkbrc --group Layout --key Use true
   kwriteconfig6 --file kxkbrc --group Layout --key VariantList ","
   kwriteconfig6 --file kxkbrc --group Layout --key ResetOldOptions true
   kwriteconfig6 --file kxkbrc --group Layout --key Options "grp:alt_shift_toggle"
+  # Мягкая перезагрузка конфигурации; в chroot D-Bus может отсутствовать
   dbus-send --session --type=signal --dest=org.kde.keyboard /Layouts org.kde.keyboard.reloadConfig 2>/dev/null || true
 '
 
-# ---------- Обход ловушки NVIDIA + Wayland: DRM KMS ----------
-sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="loglevel=3 quiet nvidia-drm.modeset=1"/' /etc/default/grub
+# ---------- Язык интерфейса KDE Plasma 6 (plasma-localerc) ----------
+runuser -u "${USERNAME}" -- bash -c '
+  kwriteconfig6 --file plasma-localerc --group Translations --key LANGUAGE "ru:en_US"
+  kwriteconfig6 --file plasma-localerc --group Formats --key LANG "ru_RU.UTF-8"
+'
+
+# ---------- NVIDIA + Wayland: DRM KMS + rootflags для безопасного отката ----------
+sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="loglevel=3 quiet nvidia-drm.modeset=1 rootflags=subvol=@"/' /etc/default/grub
 
 # ---------- GRUB (UEFI) ----------
 grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=ARCH
 grub-mkconfig -o /boot/grub/grub.cfg
 
-# ---------- Обход ловушки Bluetooth-геймпадов: параметры BLE ----------
+# ---------- Bluetooth LE для xpadneo (по официальному troubleshooting) ----------
 if [[ -f /etc/bluetooth/main.conf ]]; then
+  sed -i '/^\[General\]/,/^\[/ s/^#\?FastConnectable=.*/FastConnectable = true/' /etc/bluetooth/main.conf || true
   sed -i '/^\[LE\]/,/^\[/ s/^#\?MinConnectionInterval=.*/MinConnectionInterval=7/' /etc/bluetooth/main.conf || true
   sed -i '/^\[LE\]/,/^\[/ s/^#\?MaxConnectionInterval=.*/MaxConnectionInterval=9/' /etc/bluetooth/main.conf || true
   sed -i '/^\[LE\]/,/^\[/ s/^#\?ConnectionLatency=.*/ConnectionLatency=0/' /etc/bluetooth/main.conf || true
@@ -234,13 +257,10 @@ SVC
 cat > /usr/local/bin/snapper-firstboot.sh <<'SVC_SCRIPT'
 #!/usr/bin/env bash
 set -e
-# Создаём конфигурации Snapper
 snapper -c root create-config / || true
 snapper -c home create-config /home || true
-# Включаем таймеры
 systemctl enable --now snapper-timeline.timer || true
 systemctl enable --now snapper-cleanup.timer || true
-# Включаем grub-btrfsd для синхронизации снапшотов с меню GRUB
 systemctl enable --now grub-btrfsd.service || true
 touch /var/lib/snapper/.configured
 SVC_SCRIPT
