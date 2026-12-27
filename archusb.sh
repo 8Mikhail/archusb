@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  Arch Gaming Installer "Aurora" v6.0
+#  Arch Gaming Installer "Aurora" v7.0
 #  Live CD → pacstrap → /mnt/continue.sh → arch-chroot → /home/user/continue2.sh
 #  KDE Plasma + Btrfs/Snapper + Steam/PortProton + VR + русский
+#  + obs-studio, vlc, discord, telegram-desktop, cuda
 # =============================================================================
 set -euo pipefail
 
@@ -42,7 +43,7 @@ read -rsp "Пароль root: " ROOT_PASS; echo
 read -rsp "Повторите пароль root: " ROOT_PASS2; echo
 [[ "$ROOT_PASS" == "$ROOT_PASS2" ]] || error "Пароли root не совпадают."
 
-# ---------- Оптимизация зеркал Live CD (для быстрого pacstrap) ----------
+# ---------- Оптимизация зеркал Live CD ----------
 if command -v reflector &>/dev/null; then
   info "Оптимизация зеркал Live CD..."
   reflector --country Russia --latest 15 --protocol https --sort rate \
@@ -125,6 +126,7 @@ cat > /etc/vconsole.conf <<'VCON'
 KEYMAP=ru
 FONT=cyr-sun16
 VCON
+mkinitcpio -P
 
 # ---------- Хост ----------
 echo "arch-gaming" > /etc/hostname
@@ -164,7 +166,7 @@ Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
 WORLD
 pacman -Syy --noconfirm
 
-# ---------- KDE Plasma ----------
+# ---------- KDE Plasma + утилиты ----------
 pacman -S --noconfirm --needed \
   plasma-meta sddm kde-applications \
   konsole dolphin \
@@ -194,6 +196,14 @@ pacman -S --noconfirm --needed \
   flatpak
 
 flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+
+# ---------- Новые медиа- и коммуникационные пакеты ----------
+pacman -S --noconfirm --needed \
+  obs-studio vlc discord telegram-desktop cuda
+
+# ---------- Инструменты для бэкапов и SDDM ----------
+pacman -S --noconfirm --needed \
+  inotify-tools sddm-kcm
 
 # ---------- Временный NOPASSWD для сборки AUR ----------
 echo "${USERNAME} ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/99-install-temp
@@ -262,7 +272,7 @@ if [[ -f /etc/bluetooth/main.conf ]]; then
   sed -i '/^\[LE\]/,/^\[/ s/^#\?ConnectionLatency=.*/ConnectionLatency=0/' /etc/bluetooth/main.conf || true
 fi
 
-# ---------- continue2.sh в /home/$USER (настройка Snapper после 1-й загрузки) ----------
+# ---------- continue2.sh (настройка Snapper после 1-й загрузки) ----------
 cat > "/home/${USERNAME}/continue2.sh" <<'CONTINUE2'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -270,14 +280,22 @@ info() { echo "[INFO] $*"; }
 warn() { echo "[WARN] $*" >&2; }
 
 info "Настройка Snapper (root / home)..."
-snapper -c root create-config / || warn "root config уже существует"
-snapper -c home create-config /home || warn "home config уже существует"
+snapper -c root create-config / 2>&1 | grep -v "already exists" || true
+snapper -c home create-config /home 2>&1 | grep -v "already exists" || true
 
-systemctl enable --now snapper-timeline.timer || true
-systemctl enable --now snapper-cleanup.timer || true
-systemctl enable --now grub-btrfsd.service || true
+# Права на .snapshots
+chmod 750 /.snapshots
 
-touch /var/lib/snapper/.configured
+# Таймеры и grub-btrfsd
+systemctl enable --now snapper-timeline.timer
+systemctl enable --now snapper-cleanup.timer
+systemctl enable --now grub-btrfsd.service
+
+# Отключаем временный сервис и удаляем этот скрипт
+systemctl disable snapper-firstboot.service 2>/dev/null || true
+rm -f /home/"${USER}"/continue2.sh
+
+touch /var/lib/snapper/.configured 2>/dev/null || mkdir -p /var/lib/snapper && touch /var/lib/snapper/.configured
 info "Snapper настроен. Снапшоты появятся в меню GRUB."
 CONTINUE2
 
@@ -324,8 +342,8 @@ if arch-chroot /mnt /continue.sh; then
   echo "============================================="
   echo "  1. Извлеките Live CD"
   echo "  2. Введите: reboot"
-  echo "  3. При первом входе: sudo /home/$USERNAME/continue2.sh"
-  echo "     (если автозапуск systemd не сработал)"
+  echo "  3. При первом входе проверьте: sudo /home/$USERNAME/continue2.sh"
+  echo "     (должен выполниться автоматически через systemd)"
   echo "============================================="
 else
   error "Сбой в /mnt/continue.sh.
