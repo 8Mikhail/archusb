@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  Arch Gaming Installer "Aurora" v7.0
-#  Live CD → pacstrap → /mnt/continue.sh → arch-chroot → /home/user/continue2.sh
-#  KDE Plasma + Btrfs/Snapper + Steam/PortProton + VR + русский
-#  + obs-studio, vlc, discord, telegram-desktop, cuda
+#  Arch Gaming Installer "Aurora" v7.2
+#  KDE Plasma + Btrfs/Snapper + Steam/PortProton + VR + CUDA + русский
+#  Пакеты: krita, onlyoffice-bin, yandex-music, obs-studio, vlc, discord,
+#          telegram-desktop, cuda, wivrn-dashboard, monado, portproton и др.
+#  Запуск из Live CD Arch Linux в UEFI-режиме (CSM выключен)
 # =============================================================================
 set -euo pipefail
 
@@ -21,23 +22,25 @@ error() { echo -e "${RED}[ERROR]${RST} $*" >&2; exit 1; }
 
 # ---------- Проверки окружения ----------
 [[ $EUID -eq 0 ]] || error "Запустите скрипт от root (Live CD)."
-[[ -d /sys/firmware/efi ]] || error "Не UEFI. Включите UEFI, отключите CSM."
-ping -c1 -W3 archlinux.org &>/dev/null || warn "Интернет не отвечает (iwctl / nmcli)."
+[[ -d /sys/firmware/efi ]] || error "Система загружена не в UEFI. Включите UEFI, отключите CSM."
+ping -c1 -W3 archlinux.org &>/dev/null || warn "Интернет не отвечает. Проверьте сеть (iwctl / nmcli)."
 
 # ---------- Ввод данных ----------
-echo; info "Доступные диски:"
-lsblk -d -o NAME,SIZE,MODEL,TYPE | grep -E 'disk|NAME'; echo
-read -rp "Диск для УДАЛЕНИЯ (sda / nvme0n1): " DISK
+echo
+info "Доступные диски:"
+lsblk -d -o NAME,SIZE,MODEL,TYPE | grep -E 'disk|NAME'
+echo
+read -rp "Диск для УДАЛЕНИЯ всех данных (sda / nvme0n1): " DISK
 DISK="/dev/${DISK#/dev/}"
 [[ -b "$DISK" ]] || error "Устройство $DISK не найдено."
 warn "ВСЕ ДАННЫЕ НА $DISK БУДУТ УНИЧТОЖЕНЫ!"
-read -rp "Введите YES заглавными: " CONFIRM
+read -rp "Введите YES заглавными, чтобы продолжить: " CONFIRM
 [[ "$CONFIRM" == "YES" ]] || error "Отменено."
 
-read -rp "Имя пользователя (латиница): " USERNAME
-[[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]] || error "Некорректное имя."
-read -rsp "Пароль $USERNAME: " USER_PASS; echo
-read -rsp "Повторите пароль $USERNAME: " USER_PASS2; echo
+read -rp "Имя пользователя (латиница, без пробелов): " USERNAME
+[[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]] || error "Некорректное имя пользователя."
+read -rsp "Пароль пользователя $USERNAME: " USER_PASS; echo
+read -rsp "Повторите пароль пользователя: " USER_PASS2; echo
 [[ "$USER_PASS" == "$USER_PASS2" ]] || error "Пароли не совпадают."
 read -rsp "Пароль root: " ROOT_PASS; echo
 read -rsp "Повторите пароль root: " ROOT_PASS2; echo
@@ -45,8 +48,8 @@ read -rsp "Повторите пароль root: " ROOT_PASS2; echo
 
 # ---------- Оптимизация зеркал Live CD ----------
 if command -v reflector &>/dev/null; then
-  info "Оптимизация зеркал Live CD..."
-  reflector --country Russia --latest 15 --protocol https --sort rate \
+  info "Оптимизация зеркал Live CD (до 20 сек)..."
+  timeout 20 reflector --country Russia --latest 15 --protocol https --sort rate \
     --save /etc/pacman.d/mirrorlist 2>/dev/null || true
   grep -q 'mirror.yandex.ru' /etc/pacman.d/mirrorlist 2>/dev/null || \
     echo "Server = https://mirror.yandex.ru/archlinux/\$repo/os/\$arch" >> /etc/pacman.d/mirrorlist
@@ -68,7 +71,7 @@ fi
 mkfs.fat -F32 -n ESP "$PART_ESP"
 mkfs.btrfs -f -L ARCH "$PART_ROOT"
 
-# ---------- Btrfs subvolumes (с @snapshots — обязательно для Snapper) ----------
+# ---------- Btrfs subvolumes ----------
 info "Создание subvolumes..."
 mount "$PART_ROOT" /mnt
 for sub in @ @home @snapshots @var_log @var_cache @swap; do
@@ -87,7 +90,7 @@ mount -o "${MOUNT_OPTS},subvol=@swap" "$PART_ROOT" /mnt/swap
 mount "$PART_ESP" /mnt/efi
 
 # ---------- Базовая система ----------
-info "pacstrap (может занять 5-15 минут)..."
+info "pacstrap (может занять 5–15 минут)..."
 if ! pacstrap -K /mnt \
   base base-devel linux linux-firmware linux-headers \
   btrfs-progs amd-ucode intel-ucode \
@@ -96,10 +99,13 @@ if ! pacstrap -K /mnt \
   reflector snapper snap-pac grub-btrfs \
   efibootmgr grub os-prober \
   sudo; then
-  error "pacstrap упал. Проверьте интернет и зеркала."
+  error "pacstrap завершился с ошибкой. Проверьте интернет и зеркала."
 fi
 
 genfstab -U /mnt >> /mnt/etc/fstab
+
+# ---------- Ускорение загрузки пакетов ----------
+sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /mnt/etc/pacman.conf || true
 
 # =============================================================================
 #  ГЕНЕРАЦИЯ /mnt/continue.sh (chroot-этап)
@@ -149,7 +155,7 @@ sed -i '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf
 grep -q '^\[multilib\]' /etc/pacman.conf || { echo "multilib не включён"; exit 1; }
 
 # ---------- Зеркала: Россия + мировые резерв ----------
-reflector --country Russia --latest 15 --protocol https --sort rate \
+timeout 25 reflector --country Russia --latest 15 --protocol https --sort rate \
   --save /etc/pacman.d/mirrorlist 2>/dev/null || {
   echo "reflector не сработал — записываю fallback"
   cat > /etc/pacman.d/mirrorlist <<'FALLBACK'
@@ -197,13 +203,20 @@ pacman -S --noconfirm --needed \
 
 flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 
-# ---------- Новые медиа- и коммуникационные пакеты ----------
+# ---------- Медиа, связь, графика, CUDA ----------
 pacman -S --noconfirm --needed \
-  obs-studio vlc discord telegram-desktop cuda
+  obs-studio vlc discord telegram-desktop cuda krita
 
-# ---------- Инструменты для бэкапов и SDDM ----------
+# ---------- Инструменты бэкапов и SDDM ----------
 pacman -S --noconfirm --needed \
   inotify-tools sddm-kcm
+
+# ---------- Настройка окружения CUDA ----------
+cat > /etc/profile.d/cuda.sh <<'CUDA'
+export CUDA_PATH=/opt/cuda
+export PATH=/opt/cuda/bin:$PATH
+CUDA
+chmod 644 /etc/profile.d/cuda.sh
 
 # ---------- Временный NOPASSWD для сборки AUR ----------
 echo "${USERNAME} ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/99-install-temp
@@ -223,7 +236,17 @@ fi
 
 # ---------- AUR-пакеты ----------
 if command -v yay &>/dev/null; then
-  AUR_PACKAGES=(portproton monado envision-xr-git game-devices-udev xpadneo-dkms protonup-qt)
+  AUR_PACKAGES=(
+    portproton
+    monado
+    envision-xr-git
+    wivrn-dashboard
+    game-devices-udev
+    xpadneo-dkms
+    protonup-qt
+    onlyoffice-bin
+    yandex-music
+  )
   AUR_FAILED=()
   for pkg in "${AUR_PACKAGES[@]}"; do
     info "AUR: $pkg"
@@ -273,31 +296,54 @@ if [[ -f /etc/bluetooth/main.conf ]]; then
 fi
 
 # ---------- continue2.sh (настройка Snapper после 1-й загрузки) ----------
-cat > "/home/${USERNAME}/continue2.sh" <<'CONTINUE2'
-#!/usr/bin/env bash
-set -euo pipefail
-info() { echo "[INFO] $*"; }
-warn() { echo "[WARN] $*" >&2; }
+{
+  echo '#!/usr/bin/env bash'
+  echo 'set -euo pipefail'
+  echo 'info() { echo "[INFO] $*"; }'
+  echo 'warn() { echo "[WARN] $*" >&2; }'
+  printf 'USER_NAME=%q\n' "${USERNAME}"
+  cat <<'CONTINUE2'
 
-info "Настройка Snapper (root / home)..."
-snapper -c root create-config / 2>&1 | grep -v "already exists" || true
-snapper -c home create-config /home 2>&1 | grep -v "already exists" || true
+# Проверяем и создаём конфиг root (безопасно для уже смонтированного @snapshots)
+if ! snapper list-configs 2>/dev/null | grep -q '^root[[:space:]]'; then
+  info "Создание конфигурации Snapper для root..."
+  umount /.snapshots 2>/dev/null || true
+  rmdir /.snapshots 2>/dev/null || true
+  snapper -c root create-config / || true
+  btrfs subvolume delete /.snapshots 2>/dev/null || true
+  mkdir -p /.snapshots
+  mount -a || true
+else
+  info "Конфигурация Snapper для root уже существует."
+fi
 
-# Права на .snapshots
-chmod 750 /.snapshots
+# Проверяем и создаём конфиг home
+if ! snapper list-configs 2>/dev/null | grep -q '^home[[:space:]]'; then
+  info "Создание конфигурации Snapper для home..."
+  snapper -c home create-config /home || true
+else
+  info "Конфигурация Snapper для home уже существует."
+fi
 
-# Таймеры и grub-btrfsd
-systemctl enable --now snapper-timeline.timer
-systemctl enable --now snapper-cleanup.timer
-systemctl enable --now grub-btrfsd.service
+chmod 750 /.snapshots 2>/dev/null || true
+
+systemctl enable --now snapper-timeline.timer || true
+systemctl enable --now snapper-cleanup.timer || true
+systemctl enable --now grub-btrfsd.service || true
+
+mkdir -p /var/lib/snapper
+touch /var/lib/snapper/.configured
+
+# Обновляем меню GRUB, чтобы появились снапшоты
+grub-mkconfig -o /boot/grub/grub.cfg || true
 
 # Отключаем временный сервис и удаляем этот скрипт
 systemctl disable snapper-firstboot.service 2>/dev/null || true
-rm -f /home/"${USER}"/continue2.sh
+rm -f "/home/${USER_NAME}/continue2.sh"
 
-touch /var/lib/snapper/.configured 2>/dev/null || mkdir -p /var/lib/snapper && touch /var/lib/snapper/.configured
-info "Snapper настроен. Снапшоты появятся в меню GRUB."
+info "Snapper настроен. Снапшоты добавлены в меню GRUB."
 CONTINUE2
+} > "/home/${USERNAME}/continue2.sh"
 
 chmod 755 "/home/${USERNAME}/continue2.sh"
 chown "${USERNAME}:${USERNAME}" "/home/${USERNAME}/continue2.sh"
@@ -337,14 +383,14 @@ info "Выполнение: arch-chroot /mnt /continue.sh"
 if arch-chroot /mnt /continue.sh; then
   rm -f /mnt/continue.sh
   echo
-  echo "============================================="
-  echo "  УСТАНОВКА ЗАВЕРШЕНА. ПЕРЕЗАГРУЗИТЕСЬ"
-  echo "============================================="
-  echo "  1. Извлеките Live CD"
+  echo "=================================================="
+  echo "  УСТАНОВКА AURORA ЗАВЕРШЕНА. ПЕРЕЗАГРУЗИТЕСЬ"
+  echo "=================================================="
+  echo "  1. Извлеките Live CD / флешку"
   echo "  2. Введите: reboot"
-  echo "  3. При первом входе проверьте: sudo /home/$USERNAME/continue2.sh"
-  echo "     (должен выполниться автоматически через systemd)"
-  echo "============================================="
+  echo "  3. При первой загрузке Snapper настроится"
+  echo "     автоматически (continue2.sh)."
+  echo "=================================================="
 else
   error "Сбой в /mnt/continue.sh.
   Отладка:
